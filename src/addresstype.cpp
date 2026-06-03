@@ -95,6 +95,12 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
         addressRet = WitnessUnknown{vSolutions[0][0], vSolutions[1]};
         return true;
     }
+    case TxoutType::WITNESS_V2_WOTS: {
+        // P2WOTS: witness version 3, 32-byte Merkle Key Tree root commitment.
+        // Encode as WitnessUnknown{3, merkle_root} so it round-trips through bech32m.
+        addressRet = WitnessUnknown{3, vSolutions[0]};
+        return true;
+    }
     case TxoutType::MULTISIG:
     case TxoutType::NULL_DATA:
     case TxoutType::NONSTANDARD:

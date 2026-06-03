@@ -6,6 +6,7 @@
 #include <script/interpreter.h>
 
 #include <crypto/ripemd160.h>
+#include <crypto/wots_sha256.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
 #include <pubkey.h>
@@ -1102,6 +1103,18 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 }
                 break;
 
+                case OP_RESERVED:
+                {
+                    // OP_RESERVED is OP_SUCCESS in tapscript (BIP-342 §4).
+                    // The former OP_WOTS_VERIFY usage has been superseded by the
+                    // P2WOTS witness version 2 output type, which is quantum-safe
+                    // and does not require any elliptic-curve key path.
+                    // This branch is intentionally unreachable: the OP_SUCCESSx scan
+                    // in ExecuteWitnessScript fires before EvalScript sees OP_RESERVED.
+                    return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+                }
+                break;
+
                 case OP_CHECKMULTISIG:
                 case OP_CHECKMULTISIGVERIFY:
                 {
@@ -1416,9 +1429,12 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
-                // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
-                // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 ||
+                 m_spent_outputs[inpos].scriptPubKey[0] == OP_3)) {
+                // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 (taproot,
+                // witness v1) or OP_3 (P2WOTS, witness v3) as needing the BIP341-style spent-output cache fields.
+                // Both use m_spent_amounts_single_hash and m_spent_scripts_single_hash in their sighash.
+                // This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
                 // but in that case validation will fail as SCRIPT_ERR_WITNESS_UNEXPECTED anyway.
                 uses_bip341_taproot = true;
@@ -1825,6 +1841,68 @@ bool GenericTransactionSignatureChecker<T>::CheckSequence(const CScriptNum& nSeq
     return true;
 }
 
+// ── P2WOTS sighash (witness version 2) ────────────────────────────────────────
+//
+// Tagged SHA-256 hash covering the full transaction, similar in structure to
+// BIP-341 SIGHASH_ALL but with a distinct domain tag ("P2WOTS/sighash") to
+// prevent cross-protocol replay.  No Schnorr / elliptic-curve machinery.
+//
+// Covered fields:
+//   epoch(0) | hash_type(SIGHASH_ALL) | nVersion | nLockTime |
+//   SHA256(all outpoints) | SHA256(all input amounts) |
+//   SHA256(all input scriptPubKeys) | SHA256(all sequences) |
+//   SHA256(all outputs) |
+//   spend_type(0 = no annex, no ext) | input_index
+//
+// The sighash commits to the prevout txid+vout through SHA256(all outpoints)
+// and input_index, binding the WOTS signature to one specific UTXO.
+template <class T>
+static bool SignatureHashP2WOTS(uint256& hash_out, const T& tx_to, uint32_t in_pos,
+                                const PrecomputedTransactionData& cache)
+{
+    assert(in_pos < tx_to.vin.size());
+    if (!(cache.m_bip341_taproot_ready && cache.m_spent_outputs_ready)) {
+        return false;
+    }
+
+    static const HashWriter HASHER_P2WOTS = TaggedHash("P2WOTS/sighash");
+    HashWriter ss{HASHER_P2WOTS};
+
+    // Epoch (same convention as BIP-341)
+    static constexpr uint8_t EPOCH = 0;
+    ss << EPOCH;
+
+    // Always SIGHASH_ALL for P2WOTS (no other hash types defined)
+    static constexpr uint8_t HASH_TYPE = SIGHASH_ALL;
+    ss << HASH_TYPE;
+
+    // Transaction-level data
+    ss << tx_to.version;
+    ss << tx_to.nLockTime;
+    ss << cache.m_prevouts_single_hash;
+    ss << cache.m_spent_amounts_single_hash;
+    ss << cache.m_spent_scripts_single_hash;
+    ss << cache.m_sequences_single_hash;
+    ss << cache.m_outputs_single_hash;
+
+    // Spend type: no annex (bit 0), no ext_flag (bits 1+) → 0
+    static constexpr uint8_t SPEND_TYPE = 0;
+    ss << SPEND_TYPE;
+
+    // Input position (identifies which prevout is being signed)
+    ss << in_pos;
+
+    hash_out = ss.GetSHA256();
+    return true;
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::ComputeP2WOTSSighash(uint256& hash_out) const
+{
+    if (!txdata) return false;
+    return SignatureHashP2WOTS(hash_out, *txTo, nIn, *txdata);
+}
+
 // explicit instantiation
 template class GenericTransactionSignatureChecker<CTransaction>;
 template class GenericTransactionSignatureChecker<CMutableTransaction>;
@@ -1987,6 +2065,200 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
+    } else if (witversion == 3 && program.size() == 32 && !is_p2sh) {
+        // ── P2WOTS: witness version 3, 32-byte Merkle Key Tree root ──────────
+        // Quantum-safe: no elliptic-curve key anywhere in the spending path.
+        // A quantum computer has nothing to attack — there is no EC point to
+        // compute the discrete log of.
+        //
+        // scriptPubKey: OP_3 <merkle_root_32B>     (34 bytes, set at coin creation)
+        //
+        // Witness layout (WOTS_WITNESS_ITEMS = 42 items):
+        //   stack[0..33]  — WOTS+ signature elements (34 x 32 bytes)
+        //   stack[34]     — slot_nonce (32 bytes): domain separator for the chosen slot key
+        //   stack[35]     — key_index (1 byte): which of the 64 slots is being spent (0-63)
+        //   stack[36..41] — auth_path (6 x 32 bytes): Merkle sibling nodes
+        //
+        // Verification:
+        //  1. Extract merkle_root from scriptPubKey (already in `program`)
+        //  2. Extract slot_nonce from stack[34], key_index from stack[35]
+        //  3. Extract sig[0..33] from stack[0..33]
+        //  4. Compute sighash = P2WOTS_tagged_SHA256(tx, in_pos)
+        //  5. msgHash = SHA256("wots39-msg-v1" || sighash)
+        //  6. Reconstruct chain tips from sig elements + slot_nonce
+        //  7. Verify SHA256(all tips) == wots_pk'
+        //  8. Verify auth_path: WotsMerkleLeaf(wots_pk') hashes up to merkle_root
+        if (!(flags & SCRIPT_VERIFY_P2WOTS)) return set_success(serror);
+
+        const size_t n_items = stack.size();
+
+        // ── Helper lambda: verify a single WOTS signer from a contiguous slice of `stack`.
+        // base    = index of the first item for this signer (signer_index byte).
+        // slotNonce, keyIndex, authPath, sigElements are out-parameters filled by this block.
+        // Returns false (setting serror) on any format or cryptographic failure.
+        // Defined as an inline block to share the sighash / msgHash already computed above.
+        // (C++ lambdas with mutable captures complicate the serror out-parameter, so we use
+        //  a local auto-lambda that calls set_error via reference capture.)
+
+        // ── Branch A: Single-sig P2WOTS (42 items) ───────────────────────────
+        if (n_items == static_cast<size_t>(WOTS39::WOTS_WITNESS_ITEMS)) {
+            // Witness layout:
+            //   stack[0..33]  — 34 WOTS+ sig elements (32 bytes each)
+            //   stack[34]     — slot_nonce (32 bytes)
+            //   stack[35]     — key_index (1 byte, 0-63)
+            //   stack[36..41] — auth_path (6 × 32 bytes)
+
+            // slot_nonce is stack[WOTS_L] (item 34)
+            const valtype& nonce_bytes = stack[WOTS39::WOTS_L];
+            if (nonce_bytes.size() != 32)
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+            uint256 slotNonce{nonce_bytes};
+
+            // key_index is stack[WOTS_L + 1] (item 35): 1 byte, value 0..63
+            const valtype& kidx_bytes = stack[WOTS39::WOTS_L + 1];
+            if (kidx_bytes.size() != 1 || kidx_bytes[0] >= WOTS39::WOTS_TREE_SLOTS)
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+            uint64_t keyIndex = kidx_bytes[0];
+
+            // auth_path: items 36-41
+            std::array<uint256, WOTS39::WOTS_TREE_HEIGHT> authPath;
+            for (int i = 0; i < WOTS39::WOTS_TREE_HEIGHT; ++i) {
+                const valtype& ap = stack[WOTS39::WOTS_L + 2 + i];
+                if (ap.size() != 32)
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                authPath[i] = uint256{ap};
+            }
+
+            uint256 merkleRoot{program};
+
+            // Compute sighash
+            uint256 sighash;
+            if (!checker.ComputeP2WOTSSighash(sighash))
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+            uint256 msgHash = WOTS39::ComputeMsgHash(sighash);
+
+            // Reconstruct WOTS public key from sig elements
+            auto digits = WOTS39::BaseWEncode(msgHash);
+            CSHA256 pkh;
+            for (int i = 0; i < WOTS39::WOTS_L; ++i) {
+                if (stack[i].size() != 32)
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                uint256 elem;
+                memcpy(elem.begin(), stack[i].data(), 32);
+                uint256 tip = WOTS39::ChainUp(elem, digits[i], WOTS39::WOTS_W - 1, slotNonce, static_cast<uint64_t>(i));
+                pkh.Write(tip.begin(), 32);
+            }
+            uint256 reconstructedPK;
+            pkh.Finalize(reconstructedPK.begin());
+
+            // Verify Merkle auth path
+            if (!WOTS39::VerifyAuthPath(reconstructedPK, keyIndex, authPath, merkleRoot))
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+
+            return set_success(serror);
+
+        // ── Branch B: Multi-sig P2WOTS (k-of-n policy) ───────────────────────
+        } else if (n_items >= 2 && stack[0].size() == 2) {
+            // stack[0] = {k, n} header (2 bytes)
+            const uint8_t k = stack[0][0];
+            const uint8_t n = stack[0][1];
+
+            // Validate policy parameters
+            if (k == 0 || n < k || n > WOTS39::WOTS_MULTISIG_MAX_N)
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+
+            // Expected item count: 1 (header) + n (roots) + k * WOTS_MULTISIG_ITEMS_PER_SIGNER (43 each)
+            const size_t expected = 1u + n + static_cast<size_t>(k) * WOTS39::WOTS_MULTISIG_ITEMS_PER_SIGNER;
+            if (n_items != expected)
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+
+            // stack[1..n] = the n Merkle roots (policy public keys)
+            std::vector<uint256> merkleRoots(n);
+            for (int i = 0; i < n; ++i) {
+                if (stack[1 + i].size() != 32)
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                merkleRoots[i] = uint256{stack[1 + i]};
+            }
+
+            // Verify the n roots reconstruct the scriptPubKey program
+            uint256 expectedCommitment = WOTS39::ComputeMultiSigCommitment(k, n, merkleRoots);
+            uint256 scriptCommitment{program};
+            if (expectedCommitment != scriptCommitment)
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+
+            // Compute sighash once (same for all signers — same tx, same input)
+            uint256 sighash;
+            if (!checker.ComputeP2WOTSSighash(sighash))
+                return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+            uint256 msgHash = WOTS39::ComputeMsgHash(sighash);
+            auto digits = WOTS39::BaseWEncode(msgHash);
+
+            // Track which signer slots have been used to prevent duplicate signer_index
+            std::vector<bool> signerUsed(n, false);
+
+            // Verify each of the k signers
+            for (int p = 0; p < k; ++p) {
+                const size_t base = 1u + n + static_cast<size_t>(p) * WOTS39::WOTS_MULTISIG_ITEMS_PER_SIGNER;
+
+                // signer_index: 1 byte, selects which of the n roots
+                const valtype& sidx_bytes = stack[base];
+                if (sidx_bytes.size() != 1 || sidx_bytes[0] >= n)
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                const uint8_t signerIdx = sidx_bytes[0];
+
+                // Reject duplicate signer (each policy slot used at most once)
+                if (signerUsed[signerIdx])
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                signerUsed[signerIdx] = true;
+
+                // sig elements: stack[base+1 .. base+34] (34 × 32 bytes)
+                // slot_nonce:   stack[base+35]            (32 bytes)
+                // key_index:    stack[base+36]            (1 byte 0-63)
+                // auth_path:    stack[base+37 .. base+42] (6 × 32 bytes)
+
+                const valtype& snonce_bytes = stack[base + 1 + WOTS39::WOTS_L];
+                if (snonce_bytes.size() != 32)
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                uint256 slotNonce{snonce_bytes};
+
+                const valtype& kidx_bytes = stack[base + 1 + WOTS39::WOTS_L + 1];
+                if (kidx_bytes.size() != 1 || kidx_bytes[0] >= WOTS39::WOTS_TREE_SLOTS)
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                uint64_t keyIndex = kidx_bytes[0];
+
+                std::array<uint256, WOTS39::WOTS_TREE_HEIGHT> authPath;
+                for (int i = 0; i < WOTS39::WOTS_TREE_HEIGHT; ++i) {
+                    const valtype& ap = stack[base + 1 + WOTS39::WOTS_L + 2 + i];
+                    if (ap.size() != 32)
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    authPath[i] = uint256{ap};
+                }
+
+                // Reconstruct WOTS public key from this signer's sig elements
+                CSHA256 pkh;
+                for (int i = 0; i < WOTS39::WOTS_L; ++i) {
+                    const valtype& elem_bytes = stack[base + 1 + i];
+                    if (elem_bytes.size() != 32)
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    uint256 elem;
+                    memcpy(elem.begin(), elem_bytes.data(), 32);
+                    uint256 tip = WOTS39::ChainUp(elem, digits[i], WOTS39::WOTS_W - 1, slotNonce, static_cast<uint64_t>(i));
+                    pkh.Write(tip.begin(), 32);
+                }
+                uint256 reconstructedPK;
+                pkh.Finalize(reconstructedPK.begin());
+
+                // Verify this signer's auth path against their assigned Merkle root
+                if (!WOTS39::VerifyAuthPath(reconstructedPK, keyIndex, authPath, merkleRoots[signerIdx]))
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+            }
+
+            return set_success(serror);
+
+        } else {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {

@@ -705,6 +705,11 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
 
     case TxoutType::ANCHOR:
         return true;
+
+    case TxoutType::WITNESS_V2_WOTS:
+        // P2WOTS requires external WOTS+ signing — not handled by this signing provider.
+        return false;
+
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }

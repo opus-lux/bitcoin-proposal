@@ -11,6 +11,7 @@
 #include <attributes.h>
 #include <script/script.h>
 #include <span.h>
+#include <uint256.h>
 
 #include <string>
 #include <optional>
@@ -31,6 +32,7 @@ enum class TxoutType {
     WITNESS_V0_SCRIPTHASH,
     WITNESS_V0_KEYHASH,
     WITNESS_V1_TAPROOT,
+    WITNESS_V2_WOTS, //!< OP_3 <32-byte Merkle Key Tree root>: quantum-safe, no EC key in spending path
     WITNESS_UNKNOWN, //!< Only for Witness versions not already defined above
 };
 
@@ -63,5 +65,17 @@ std::optional<std::pair<int, std::vector<std::span<const unsigned char>>>> Match
 
 /** Generate a multisig script. */
 CScript GetScriptForMultisig(int nRequired, const std::vector<CPubKey>& keys);
+
+/** Generate a P2WOTS scriptPubKey: OP_3 <merkle_root_32B>.
+ *  Quantum-safe: no elliptic-curve key; only spendable via a valid WOTS+ signature
+ *  and a Merkle authentication path proving slot key membership. */
+CScript GetScriptForP2WOTS(const uint256& wots_pk);
+
+/** Generate a P2WOTS k-of-n multi-sig scriptPubKey: OP_3 <multisig_commitment_32B>.
+ *  Uses the same 34-byte format as single-sig P2WOTS; the 32-byte program encodes:
+ *    multisig_commitment = SHA256("wots39-multisig-v1" || k || n || root[0] || ... || root[n-1])
+ *  Requires 1 ≤ k ≤ n ≤ WOTS39::WOTS_MULTISIG_MAX_N.
+ *  For Lightning channel funding, use k=2, n=2 with the two participants' Merkle roots. */
+CScript GetScriptForP2WOTSMultiSig(uint8_t k, uint8_t n, const std::vector<uint256>& merkle_roots);
 
 #endif // BITCOIN_SCRIPT_SOLVER_H
